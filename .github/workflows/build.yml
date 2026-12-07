@@ -15,6 +15,10 @@ jobs:
           python-version: "3.13"
       - run: pip install pillow pyinstaller
       - run: pyinstaller --onefile --noconsole --name ScreenHelper screen_helper.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenHelper
+          path: dist/ScreenHelper.exe
       - run: gh release create "v${{ github.run_number }}" dist/ScreenHelper.exe --title "ScreenHelper v${{ github.run_number }}" --notes "Скачайте ScreenHelper.exe"
         env:
           GH_TOKEN: ${{ github.token }}
