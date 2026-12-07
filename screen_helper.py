@@ -63,6 +63,42 @@ def load_key(path, name):
     return key
 
 
+def read_key(path):
+    return path.read_text().strip() if path.exists() else ""
+
+
+def settings(root, keys):
+    """Окно, где можно вставить или заменить ключи (Ctrl+V работает)."""
+    w = window(root, "Ключи API")
+    fields = []
+    for row, (name, label, path) in enumerate((("gemini", "Gemini API", KEY_FILE),
+                                               ("router", "OpenRouter", ROUTER_KEY_FILE))):
+        tk.Label(w, text=label + ":").grid(row=row, column=0, sticky="w", padx=8, pady=6)
+        e = tk.Entry(w, width=50, show="*")
+        e.insert(0, keys[name])
+        e.grid(row=row, column=1, padx=8, pady=6)
+        fields.append((name, path, e))
+
+    def toggle():
+        for _, _, e in fields:
+            e.config(show="" if shown.get() else "*")
+
+    def save():
+        for name, path, e in fields:
+            keys[name] = e.get().strip()
+            if keys[name]:
+                path.write_text(keys[name])
+            elif path.exists():
+                path.unlink()
+        w.destroy()
+
+    shown = tk.BooleanVar()
+    tk.Checkbutton(w, text="Показать ключи", variable=shown, command=toggle).grid(
+        row=2, column=1, sticky="w", padx=8)
+    tk.Button(w, text="Сохранить", width=16, command=save).grid(row=3, column=1, sticky="e", padx=8, pady=8)
+    fields[0][2].focus_set()
+
+
 def window(root, title):
     w = tk.Toplevel(root)
     w.title(title)
@@ -91,17 +127,24 @@ def show_answer(root, ask, key, prompt, png):
     poll()
 
 
-def show_menu(root, key, router_key, png):
+def show_menu(root, keys, png):
     m = window(root, "Скриншот")
     m.geometry(f"+{root.winfo_pointerx()}+{root.winfo_pointery()}")
 
     def gemini(prompt):
         m.destroy()
-        show_answer(root, ask_gemini, key, prompt, png)
+        show_answer(root, ask_gemini, keys["gemini"], prompt, png)
 
     def backup():
         m.destroy()
-        show_answer(root, ask_openrouter, router_key, CHECK, png)
+        if not keys["router"]:
+            settings(root, keys)  # ключа OpenRouter ещё нет: вставьте и нажмите кнопку снова
+            return
+        show_answer(root, ask_openrouter, keys["router"], CHECK, png)
+
+    def setup():
+        m.destroy()
+        settings(root, keys)
 
     def claude():
         webbrowser.open("https://claude.ai/new")  # скриншот остаётся в буфере: Ctrl+V
@@ -111,6 +154,7 @@ def show_menu(root, key, router_key, png):
                           ("Перевести", lambda: gemini(TRANSLATE)),
                           ("Проверить (Claude): потом Ctrl+V", claude)):
         tk.Button(m, text=label, width=34, command=action).pack(fill="x", padx=8, pady=4)
+    tk.Button(m, text="⚙ Ключи API", width=34, command=setup).pack(fill="x", padx=8, pady=4)
     fallback = tk.Button(m, text="Лимит кончился → OpenRouter", command=backup)
 
 
@@ -120,7 +164,7 @@ def main():
     key = load_key(KEY_FILE, "Gemini API")
     if not key:
         return
-    router_key = load_key(ROUTER_KEY_FILE, "OpenRouter")
+    keys = {"gemini": key, "router": read_key(ROUTER_KEY_FILE)}
     clip_number = ctypes.windll.user32.GetClipboardSequenceNumber
     seen, last = clip_number(), None
 
@@ -137,7 +181,7 @@ def main():
                     digest = hashlib.sha256(buf.getvalue()).digest()
                     if digest != last:  # Windows может записать один снимок дважды
                         last = digest
-                        show_menu(root, key, router_key, buf.getvalue())
+                        show_menu(root, keys, buf.getvalue())
             except OSError:
                 pass  # буфер занят, повторим на следующем круге
         root.after(400, watch)
