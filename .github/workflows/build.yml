@@ -13,8 +13,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: pip install pillow pyinstaller
-      - run: pyinstaller --onefile --noconsole --name ScreenHelper screen_helper.py
+      - run: pip install pillow pyinstaller pystray
+      - run: python -c "import screen_helper; screen_helper.make_icon(256).save('icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+      - run: pyinstaller --onefile --noconsole --icon icon.ico --hidden-import pystray._win32 --name ScreenHelper screen_helper.py
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenHelper
