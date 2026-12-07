@@ -1,10 +1,13 @@
 """Win+Shift+S -> меню: объяснить / перевести (Gemini), проверить (claude.ai)."""
-import base64, ctypes, hashlib, io, json, pathlib, threading, urllib.error, urllib.request, webbrowser
+import base64, ctypes, hashlib, io, json, pathlib, threading, time, urllib.error, urllib.request, webbrowser
 import tkinter as tk
 from tkinter import scrolledtext
 from PIL import Image, ImageGrab
 
 MODEL = "gemini-3.8-flash"
+# Запасные модели OpenRouter по очереди (нужны модели, которые видят картинки; DeepSeek сам по себе картинки не читает).
+# Список можно менять: названия моделей смотрите на openrouter.ai/models (фильтр: Free + Image).
+ROUTER_MODELS = ["openrouter/free", "google/gemma-3-27b-it:free", "meta-llama/llama-3.2-11b-vision-instruct:free"]
 KEY_FILE = pathlib.Path.home() / ".screen_helper_key"  # вне папки проекта, не попадёт на GitHub
 ROUTER_KEY_FILE = pathlib.Path.home() / ".screen_helper_openrouter_key"
 EXPLAIN = "Объясни по-русски простыми словами, что на скриншоте."
@@ -28,30 +31,57 @@ def ask_gemini(key, prompt, png):
     req = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
         json.dumps(body).encode(), {"Content-Type": "application/json", "x-goog-api-key": key})
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            return answer_text(json.load(r))
-    except urllib.error.HTTPError as e:
-        hint = "Лимит Gemini кончился, попробуйте позже.\n" if e.code == 429 else ""
-        return f"{hint}Ошибка {e.code}: {e.read().decode(errors='replace')[:500]}"
-    except Exception as e:
-        return f"Не получилось: {e}"
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return True, answer_text(json.load(r))
+        except urllib.error.HTTPError as e:
+            if e.code == 503 and attempt < 2:  # модель перегружена, пробуем ещё раз
+                time.sleep(3)
+                continue
+            hint = "Лимит Gemini кончился, попробуйте позже.\n" if e.code == 429 else ""
+            hint = hint or ("Gemini сейчас перегружен, попробуйте через минуту.\n" if e.code == 503 else "")
+            return False, f"{hint}Ошибка {e.code}: {e.read().decode(errors='replace')[:500]}"
+        except Exception as e:
+            return False, f"Не получилось: {e}"
 
 
 def ask_openrouter(key, prompt, png):
     url = "data:image/png;base64," + base64.b64encode(png).decode()
-    body = {"model": "openrouter/free", "messages": [{"role": "user", "content": [
-        {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]}
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions", json.dumps(body).encode(),
-        {"Content-Type": "application/json", "Authorization": "Bearer " + key})
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            return json.load(r)["choices"][0]["message"]["content"] or "Пустой ответ"
-    except urllib.error.HTTPError as e:
-        return f"Ошибка OpenRouter {e.code}: {e.read().decode(errors='replace')[:500]}"
-    except Exception as e:
-        return f"Не получилось: {e!r}"
+    errors = []
+    for model in ROUTER_MODELS:
+        body = {"model": model, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]}]}
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions", json.dumps(body).encode(),
+            {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                text = json.load(r)["choices"][0]["message"]["content"]
+            if text:
+                return True, f"[OpenRouter: {model}]\n\n{text}"
+            errors.append(f"{model}: пустой ответ")
+        except urllib.error.HTTPError as e:
+            errors.append(f"{model}: ошибка {e.code} {e.read().decode(errors='replace')[:150]}")
+        except Exception as e:
+            errors.append(f"{model}: {e!r}")
+    return False, "OpenRouter тоже не ответил:\n" + "\n".join(errors)
+
+
+def ask_auto(keys, prompt, png):
+    """Сначала Gemini; если отказал (перегрузка, лимит, ошибка) - сразу запасные модели через OpenRouter."""
+    gemini_error = "Ключ Gemini не задан."
+    if keys["gemini"]:
+        ok, text = ask_gemini(keys["gemini"], prompt, png)
+        if ok:
+            return text
+        gemini_error = text
+    if not keys["router"]:
+        return gemini_error + "\n\nСовет: вставьте ключ OpenRouter (⚙ Ключи API), и при отказе Gemini ответ придёт оттуда сам."
+    ok, text = ask_openrouter(keys["router"], prompt, png)
+    if ok:
+        return "Gemini не ответил, использован запасной вариант.\n" + text
+    return gemini_error + "\n\n" + text
 
 
 def read_key(path):
@@ -99,13 +129,13 @@ def window(root, title):
     return w
 
 
-def show_answer(root, ask, key, prompt, png):
+def show_answer(root, keys, prompt, png):
     w = window(root, "Ответ")
     box = scrolledtext.ScrolledText(w, width=70, height=22, wrap="word", font=("Segoe UI", 11))
     box.pack(fill="both", expand=True)
     box.insert("end", "Думаю...")
     result = []
-    threading.Thread(target=lambda: result.append(ask(key, prompt, png)), daemon=True).start()
+    threading.Thread(target=lambda: result.append(ask_auto(keys, prompt, png)), daemon=True).start()
 
     def poll():
         if not box.winfo_exists():
@@ -124,17 +154,10 @@ def show_menu(root, keys, png):
 
     def gemini(prompt):
         m.destroy()
-        if not keys["gemini"]:
-            settings(root, keys)  # ключа Gemini ещё нет
+        if not keys["gemini"] and not keys["router"]:
+            settings(root, keys)  # ни одного ключа ещё нет
             return
-        show_answer(root, ask_gemini, keys["gemini"], prompt, png)
-
-    def backup():
-        m.destroy()
-        if not keys["router"]:
-            settings(root, keys)  # ключа OpenRouter ещё нет: вставьте и нажмите кнопку снова
-            return
-        show_answer(root, ask_openrouter, keys["router"], CHECK, png)
+        show_answer(root, keys, prompt, png)
 
     def setup():
         m.destroy()
@@ -142,14 +165,13 @@ def show_menu(root, keys, png):
 
     def claude():
         webbrowser.open("https://claude.ai/new")  # скриншот остаётся в буфере: Ctrl+V
-        fallback.pack(fill="x", padx=8, pady=4)
 
     for label, action in (("Объяснить", lambda: gemini(EXPLAIN)),
                           ("Перевести", lambda: gemini(TRANSLATE)),
                           ("Проверить (Claude): потом Ctrl+V", claude)):
         tk.Button(m, text=label, width=34, command=action).pack(fill="x", padx=8, pady=4)
     tk.Button(m, text="⚙ Ключи API", width=34, command=setup).pack(fill="x", padx=8, pady=4)
-    fallback = tk.Button(m, text="Лимит кончился → OpenRouter", command=backup)
+    tk.Button(m, text="Закрыть программу совсем", width=34, command=root.destroy).pack(fill="x", padx=8, pady=4)
 
 
 def main():
@@ -160,8 +182,11 @@ def main():
              padx=20, pady=10).pack()
     tk.Button(root, text="⚙ Ключи API (Gemini / OpenRouter)", width=34,
               command=lambda: settings(root, keys)).pack(padx=10, pady=4)
+    tk.Button(root, text="Свернуть (работает в фоне)", width=34,
+              command=root.withdraw).pack(padx=10, pady=4)
     tk.Button(root, text="Выход", width=34, command=root.destroy).pack(padx=10, pady=(0, 10))
-    if not keys["gemini"]:
+    root.protocol("WM_DELETE_WINDOW", root.withdraw)  # крестик прячет окно, программа продолжает работать
+    if not keys["gemini"] and not keys["router"]:
         settings(root, keys)
     clip_number = ctypes.windll.user32.GetClipboardSequenceNumber
     seen, last = clip_number(), None
