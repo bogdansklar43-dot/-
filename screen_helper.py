@@ -1,8 +1,8 @@
 """Win+Shift+S -> меню: объяснить / перевести (Gemini), проверить (claude.ai)."""
-import base64, ctypes, hashlib, io, json, pathlib, threading, time, urllib.error, urllib.request, webbrowser
+import base64, ctypes, hashlib, io, json, os, pathlib, queue, subprocess, sys, threading, time, urllib.error, urllib.request, webbrowser
 import tkinter as tk
-from tkinter import scrolledtext
-from PIL import Image, ImageGrab
+from tkinter import messagebox, scrolledtext
+from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
 MODEL = "gemini-3.8-flash"
 # Запасные модели OpenRouter по очереди (нужны модели, которые видят картинки; DeepSeek сам по себе картинки не читает).
@@ -82,6 +82,71 @@ def ask_auto(keys, prompt, png):
     if ok:
         return "Gemini не ответил, использован запасной вариант.\n" + text
     return gemini_error + "\n\n" + text
+
+
+TRAY = []  # значок возле часов (если получилось его создать)
+
+
+def make_icon(size=256):
+    """Иконка приложения: синий квадрат с рамкой-прицелом скриншота."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 5, fill=(37, 99, 235, 255))
+    a, b, n, w = size * 0.22, size * 0.78, size * 0.2, max(2, size // 14)
+    for pts in (((a, a + n), (a, a), (a + n, a)), ((b - n, a), (b, a), (b, a + n)),
+                ((a, b - n), (a, b), (a + n, b)), ((b - n, b), (b, b), (b, b - n))):
+        d.line(pts, fill="white", width=w, joint="curve")
+    c, r = size / 2, size * 0.07
+    d.ellipse((c - r, c - r, c + r, c + r), fill="white")
+    return img
+
+
+def already_running():
+    ctypes.windll.kernel32.CreateMutexW(None, False, "ScreenHelper_single_instance")
+    return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+
+
+def startup_link():
+    return pathlib.Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/ScreenHelper.lnk"
+
+
+def make_shortcut(kind):
+    """kind: 'Desktop' или 'Startup'. Возвращает путь к созданному ярлыку."""
+    exe = sys.executable
+    frozen = getattr(sys, "frozen", False)
+    args = "" if frozen else f'"{pathlib.Path(__file__).resolve()}"'
+    q = lambda t: str(t).replace("'", "''")
+    ps = (f"$d=[Environment]::GetFolderPath('{kind}');$p=Join-Path $d 'ScreenHelper.lnk';"
+          f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p);"
+          f"$s.TargetPath='{q(exe)}';$s.Arguments='{q(args)}';$s.WorkingDirectory='{q(pathlib.Path(exe).parent)}';"
+          f"$s.IconLocation='{q(exe)},0';$s.Save();Write-Output $p")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                         creationflags=0x08000000, check=True)  # без чёрного окна
+    return out.stdout.strip()
+
+
+def start_tray(commands):
+    try:
+        import pystray
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть окно", lambda icon, item: commands.put("show"), default=True),
+            pystray.MenuItem("Ключи API", lambda icon, item: commands.put("keys")),
+            pystray.MenuItem("Выход", lambda icon, item: commands.put("quit")))
+        icon = pystray.Icon("ScreenHelper", make_icon(64), "ScreenHelper: Win+Shift+S", menu)
+        icon.run_detached()
+        TRAY.append(icon)
+        return True
+    except Exception:
+        return False
+
+
+def quit_app(root):
+    for icon in TRAY:
+        try:
+            icon.stop()
+        except Exception:
+            pass
+    root.destroy()
 
 
 def read_key(path):
@@ -171,28 +236,72 @@ def show_menu(root, keys, png):
                           ("Проверить (Claude): потом Ctrl+V", claude)):
         tk.Button(m, text=label, width=34, command=action).pack(fill="x", padx=8, pady=4)
     tk.Button(m, text="⚙ Ключи API", width=34, command=setup).pack(fill="x", padx=8, pady=4)
-    tk.Button(m, text="Закрыть программу совсем", width=34, command=root.destroy).pack(fill="x", padx=8, pady=4)
+    tk.Button(m, text="Закрыть программу совсем", width=34, command=lambda: quit_app(root)).pack(fill="x", padx=8, pady=4)
 
 
 def main():
+    if already_running():
+        ctypes.windll.user32.MessageBoxW(0, "ScreenHelper уже работает: ищите значок возле часов.", "ScreenHelper", 0x40)
+        return
     root = tk.Tk()
-    root.title("ScreenHelper")
+    root.withdraw()  # корень всегда скрыт, как раньше; окно программы - отдельное
+    try:
+        root.iconphoto(True, ImageTk.PhotoImage(make_icon(64)))
+    except Exception:
+        pass
     keys = {"gemini": read_key(KEY_FILE), "router": read_key(ROUTER_KEY_FILE)}
-    tk.Label(root, text="Программа работает.\nНажимайте Win+Shift+S.", font=("Segoe UI", 11),
+    commands = queue.Queue()
+    tray = start_tray(commands)
+
+    panel = tk.Toplevel(root)
+    panel.title("ScreenHelper")
+    hide = panel.withdraw if tray else panel.iconify  # без значка у часов окно только сворачиваем
+    panel.protocol("WM_DELETE_WINDOW", hide)
+    tk.Label(panel, text="Программа работает.\nНажимайте Win+Shift+S.", font=("Segoe UI", 11),
              padx=20, pady=10).pack()
-    tk.Button(root, text="⚙ Ключи API (Gemini / OpenRouter)", width=34,
-              command=lambda: settings(root, keys)).pack(padx=10, pady=4)
-    tk.Button(root, text="Свернуть (работает в фоне)", width=34,
-              command=root.withdraw).pack(padx=10, pady=4)
-    tk.Button(root, text="Выход", width=34, command=root.destroy).pack(padx=10, pady=(0, 10))
-    root.protocol("WM_DELETE_WINDOW", root.withdraw)  # крестик прячет окно, программа продолжает работать
+    tk.Button(panel, text="⚙ Ключи API (Gemini / OpenRouter)", width=36,
+              command=lambda: settings(root, keys)).pack(padx=10, pady=3)
+
+    def desktop_link():
+        try:
+            messagebox.showinfo("Ярлык", "Ярлык создан:\n" + make_shortcut("Desktop"), parent=panel)
+        except Exception as e:
+            messagebox.showerror("Ярлык", f"Не получилось: {e}", parent=panel)
+
+    def toggle_autostart():
+        try:
+            if autostart.get():
+                make_shortcut("Startup")
+            elif startup_link().exists():
+                startup_link().unlink()
+        except Exception as e:
+            messagebox.showerror("Автозапуск", f"Не получилось: {e}", parent=panel)
+
+    tk.Button(panel, text="Создать ярлык на рабочем столе", width=36, command=desktop_link).pack(padx=10, pady=3)
+    autostart = tk.BooleanVar(value=startup_link().exists())
+    tk.Checkbutton(panel, text="Запускать вместе с Windows", variable=autostart,
+                   command=toggle_autostart).pack(padx=10, pady=3)
+    tk.Button(panel, text="Свернуть (работает в фоне)", width=36, command=hide).pack(padx=10, pady=3)
+    tk.Button(panel, text="Выход", width=36, command=lambda: quit_app(root)).pack(padx=10, pady=(3, 10))
     if not keys["gemini"] and not keys["router"]:
         settings(root, keys)
+
     clip_number = ctypes.windll.user32.GetClipboardSequenceNumber
     seen, last = clip_number(), None
 
     def watch():
         nonlocal seen, last
+        while not commands.empty():  # команды из значка у часов
+            cmd = commands.get_nowait()
+            if cmd == "show":
+                panel.deiconify()
+                panel.lift()
+                panel.focus_force()
+            elif cmd == "keys":
+                settings(root, keys)
+            elif cmd == "quit":
+                quit_app(root)
+                return
         number = clip_number()
         if number != seen:
             try:
@@ -211,6 +320,7 @@ def main():
 
     watch()
     root.mainloop()
+    os._exit(0)  # гарантированно гасим и значок у часов
 
 
 if __name__ == "__main__":
