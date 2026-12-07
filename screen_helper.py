@@ -1,7 +1,7 @@
 """Win+Shift+S -> меню: объяснить / перевести (Gemini), проверить (claude.ai)."""
 import base64, ctypes, hashlib, io, json, pathlib, threading, urllib.error, urllib.request, webbrowser
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, simpledialog
+from tkinter import scrolledtext
 from PIL import Image, ImageGrab
 
 MODEL = "gemini-3.8-flash"
@@ -52,15 +52,6 @@ def ask_openrouter(key, prompt, png):
         return f"Ошибка OpenRouter {e.code}: {e.read().decode(errors='replace')[:500]}"
     except Exception as e:
         return f"Не получилось: {e!r}"
-
-
-def load_key(path, name):
-    key = path.read_text().strip() if path.exists() else ""
-    if not key:
-        key = (simpledialog.askstring("Ключ", f"Вставьте ключ {name}:", show="*") or "").strip()
-        if key:
-            path.write_text(key)
-    return key
 
 
 def read_key(path):
@@ -133,6 +124,9 @@ def show_menu(root, keys, png):
 
     def gemini(prompt):
         m.destroy()
+        if not keys["gemini"]:
+            settings(root, keys)  # ключа Gemini ещё нет
+            return
         show_answer(root, ask_gemini, keys["gemini"], prompt, png)
 
     def backup():
@@ -160,11 +154,15 @@ def show_menu(root, keys, png):
 
 def main():
     root = tk.Tk()
-    root.withdraw()
-    key = load_key(KEY_FILE, "Gemini API")
-    if not key:
-        return
-    keys = {"gemini": key, "router": read_key(ROUTER_KEY_FILE)}
+    root.title("ScreenHelper")
+    keys = {"gemini": read_key(KEY_FILE), "router": read_key(ROUTER_KEY_FILE)}
+    tk.Label(root, text="Программа работает.\nНажимайте Win+Shift+S.", font=("Segoe UI", 11),
+             padx=20, pady=10).pack()
+    tk.Button(root, text="⚙ Ключи API (Gemini / OpenRouter)", width=34,
+              command=lambda: settings(root, keys)).pack(padx=10, pady=4)
+    tk.Button(root, text="Выход", width=34, command=root.destroy).pack(padx=10, pady=(0, 10))
+    if not keys["gemini"]:
+        settings(root, keys)
     clip_number = ctypes.windll.user32.GetClipboardSequenceNumber
     seen, last = clip_number(), None
 
@@ -186,7 +184,6 @@ def main():
                 pass  # буфер занят, повторим на следующем круге
         root.after(400, watch)
 
-    messagebox.showinfo("Готово", "Программа работает. Нажимайте Win+Shift+S.\nЗакрыть: Диспетчер задач.")
     watch()
     root.mainloop()
 
